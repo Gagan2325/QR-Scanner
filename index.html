@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QR Scanner</title>
+  <style>
+    :root{
+      --bg:#0b0f14; --card:#111827; --muted:#9aa4b2; --accent:#4f46e5; --success:#10b981; --danger:#ef4444;
+    }
+    *{box-sizing:border-box}
+    body{margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,"Helvetica Neue",Arial; background:var(--bg); color:#e5e7eb;}
+    .wrap{max-width:960px; margin:40px auto; padding:24px;}
+    h1{font-size:clamp(22px,2.6vw,34px); margin:0 0 14px}
+    p.lead{color:var(--muted); margin:0 0 20px}
+
+    .scanner-card{background:linear-gradient(180deg,rgba(255,255,255,.04),rgba(255,255,255,.02)); border:1px solid rgba(255,255,255,.08); border-radius:20px; padding:18px; box-shadow:0 10px 35px rgba(0,0,0,.35)}
+
+    .video-stage{position:relative; border-radius:16px; overflow:hidden; background:#000; aspect-ratio:3/4; display:grid; place-items:center}
+    video{width:100%; height:100%; object-fit:cover}
+
+    /* scanning overlay */
+    .overlay{position:absolute; inset:0; pointer-events:none}
+    .frame{position:absolute; width:min(70%,420px); aspect-ratio:1/1; left:50%; top:50%; transform:translate(-50%,-50%); border-radius:14px;}
+    .frame:before,.frame:after{content:""; position:absolute; inset:0; border:2px dashed rgba(255,255,255,.4); border-radius:14px}
+    .laser{position:absolute; left:50%; top:15%; width:72%; height:2px; background:linear-gradient(90deg,transparent, rgba(79,70,229,.9), transparent); transform:translateX(-50%); filter:blur(.2px); animation:scan 2.3s linear infinite}
+    @keyframes scan{0%{top:15%} 100%{top:85%}}
+
+    .controls{display:flex; gap:10px; flex-wrap:wrap; margin:16px 0 6px}
+    .controls > *{flex:1 1 auto}
+
+    select, button{
+      background:#111827; color:#e5e7eb; border:1px solid rgba(255,255,255,.12); padding:10px 12px; border-radius:12px; outline:none; font-size:14px; transition:.2s ease; cursor:pointer
+    }
+    select:focus, button:focus{box-shadow:0 0 0 3px rgba(79,70,229,.35)}
+    button.primary{background:var(--accent); border-color:transparent}
+    button.ghost{background:transparent}
+    button.success{background:var(--success); border-color:transparent}
+    button.danger{background:var(--danger); border-color:transparent}
+    button[disabled]{opacity:.6; cursor:not-allowed}
+
+    .result{margin-top:14px; background:#0f172a; border:1px solid rgba(255,255,255,.08); border-radius:14px; padding:14px}
+    .result small{display:block; color:var(--muted); margin-bottom:6px}
+    .result .value{word-wrap:anywhere; font-size:15px; line-height:1.45}
+
+    .footer{display:flex; gap:10px; margin-top:10px; flex-wrap:wrap}
+    .badge{font-size:12px; color:var(--muted)}
+    a{color:#a5b4fc}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>QR Scanner</h1>
+    <p class="lead">Pure HTML & CSS UI, with a tiny bit of JavaScript to access the camera and decode QR codes. Works on most modern browsers.</p>
+
+    <div class="scanner-card">
+      <div class="controls">
+        <select id="cameraSelect" title="Camera"></select>
+        <button id="startBtn" class="primary">Start camera</button>
+        <button id="stopBtn" class="ghost" disabled>Stop</button>
+        <button id="torchBtn" class="ghost" disabled>Toggle torch</button>
+      </div>
+
+      <div class="video-stage">
+        <video id="video" muted playsinline></video>
+        <div class="overlay">
+          <div class="frame"></div>
+          <div class="laser"></div>
+        </div>
+      </div>
+
+      <div class="result" id="resultBox" hidden>
+        <small>Scanned QR content</small>
+        <div class="value" id="resultText">–</div>
+        <div class="footer">
+          <button id="copyBtn">Copy</button>
+          <a id="openLink" href="#" target="_blank" rel="noopener">Open as link</a>
+          <span class="badge" id="engineBadge">Engine: <em>—</em></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ZXing fallback (loaded only if needed) -->
+  <script id="zxingScript" defer src="https://cdn.jsdelivr.net/npm/@zxing/library@0.20.0/umd/index.min.js" onload="window.__ZXING_READY=true" ></script>
+
+  <script>
+  (function(){
+    const video = document.getElementById('video');
+    const cameraSelect = document.getElementById('cameraSelect');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const torchBtn = document.getElementById('torchBtn');
+    const resultBox = document.getElementById('resultBox');
+    const resultText = document.getElementById('resultText');
+    const copyBtn = document.getElementById('copyBtn');
+    const openLink = document.getElementById('openLink');
+    const engineBadge = document.getElementById('engineBadge');
+
+    let stream = null;
+    let scanning = false;
+    let track = null;
+    let barcodeDetector = null;
+    let zxingReader = null;
+
+    async function listCameras(){
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const vids = devices.filter(d => d.kind === 'videoinput');
+      cameraSelect.innerHTML = '';
+      vids.forEach((d,i)=>{
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `Camera ${i+1}`;
+        cameraSelect.appendChild(opt);
+      });
+    }
+
+    async function start(){
+      try{
+        const deviceId = cameraSelect.value || undefined;
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            deviceId: deviceId ? {exact: deviceId} : undefined,
+            facingMode: deviceId ? undefined : 'environment',
+            focusMode: 'continuous'
+          },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        track = stream.getVideoTracks()[0];
+        enableTorchIfAvailable(track);
+        scanning = true;
+        startBtn.disabled = true; stopBtn.disabled = false; torchBtn.disabled = false;
+        engineBadge.querySelector('em').textContent = await pickEngine();
+        loop();
+      }catch(err){
+        alert('Camera error: ' + err.message);
+      }
+    }
+
+    function stop(){
+      scanning = false;
+      if(stream){
+        stream.getTracks().forEach(t=>t.stop());
+        stream = null; track = null;
+      }
+      startBtn.disabled = false; stopBtn.disabled = true; torchBtn.disabled = true;
+    }
+
+    async function pickEngine(){
+      if('BarcodeDetector' in window){
+        const formats = await BarcodeDetector.getSupportedFormats();
+        if(formats.includes('qr_code')){
+          barcodeDetector = new BarcodeDetector({formats:['qr_code']});
+          return 'BarcodeDetector (native)';
+        }
+      }
+      // ZXing fallback
+      if(window.__ZXING_READY && window.ZXing){
+        zxingReader = new ZXing.BrowserMultiFormatReader();
+        return 'ZXing (fallback)';
+      }
+      // If not yet loaded, poll briefly
+      return new Promise(resolve=>{
+        const t = setInterval(()=>{
+          if(window.__ZXING_READY && window.ZXing){
+            zxingReader = new ZXing.BrowserMultiFormatReader();
+            clearInterval(t); resolve('ZXing (fallback)');
+          }
+        }, 200);
+        setTimeout(()=>{clearInterval(t); resolve('ZXing (loading…)')}, 1500);
+      });
+    }
+
+    function enableTorchIfAvailable(track){
+      const caps = track?.getCapabilities?.();
+      torchBtn.hidden = !(caps && 'torch' in caps);
+    }
+
+    async function loop(){
+      const cnv = document.createElement('canvas');
+      const ctx = cnv.getContext('2d', { willReadFrequently: true });
+
+      while(scanning){
+        await new Promise(r=>requestAnimationFrame(r));
+        if(video.readyState < 2) continue;
+
+        const size = Math.min(video.videoWidth, video.videoHeight);
+        const sx = (video.videoWidth - size)/2;
+        const sy = (video.videoHeight - size)/2;
+
+        cnv.width = size; cnv.height = size;
+        ctx.drawImage(video, sx, sy, size, size, 0, 0, size, size);
+
+        try{
+          let text = null;
+          if(barcodeDetector){
+            const blobs = await new Promise(res=> cnv.toBlob(res, 'image/jpeg', .7));
+            const imgBitmap = await createImageBitmap(blobs);
+            const codes = await barcodeDetector.detect(imgBitmap);
+            if(codes && codes[0]) text = codes[0].rawValue;
+          } else if(zxingReader){
+            const luminance = ctx.getImageData(0,0,size,size);
+            try{
+              const res = ZXing.BrowserBarcodeReader ? await new ZXing.BrowserBarcodeReader().decodeBitmap(luminance) : await zxingReader.decodeFromCanvas(cnv);
+              text = res?.text || null;
+            }catch(e){ /* no-op per frame */ }
+          }
+
+          if(text){
+            showResult(text);
+            // brief pause to avoid duplicate triggers
+            await new Promise(r=>setTimeout(r, 800));
+          }
+        }catch(e){ /* ignore frame errors */ }
+      }
+    }
+
+    function showResult(text){
+      resultBox.hidden = false;
+      resultText.textContent = text;
+      try{
+        const url = new URL(text);
+        openLink.href = url.href; openLink.style.display = 'inline';
+      }catch{ openLink.style.display = 'none'; }
+    }
+
+    async function toggleTorch(){
+      if(!track) return;
+      const caps = track.getCapabilities?.();
+      if(!(caps && 'torch' in caps)) return;
+      const settings = track.getSettings();
+      const newTorch = !settings.torch;
+      try{ await track.applyConstraints({ advanced: [{ torch: newTorch }] }); }catch{}
+    }
+
+    copyBtn.addEventListener('click', async()=>{
+      const text = resultText.textContent.trim();
+      if(!text) return;
+      try{ await navigator.clipboard.writeText(text); copyBtn.textContent='Copied!'; setTimeout(()=>copyBtn.textContent='Copy', 1200);}catch{}
+    });
+
+    startBtn.addEventListener('click', start);
+    stopBtn.addEventListener('click', stop);
+    torchBtn.addEventListener('click', toggleTorch);
+    cameraSelect.addEventListener('change', ()=>{ if(stream) { stop(); start(); } });
+
+    // On load
+    (async()=>{
+      if(navigator.mediaDevices?.getUserMedia){
+        try{
+          // call once to unlock labels on iOS after permission
+          await navigator.mediaDevices.getUserMedia({video:true});
+        }catch{}
+        await listCameras();
+      } else {
+        alert('getUserMedia is not supported in this browser.');
+      }
+    })();
+
+    // Cleanup on page unload
+    window.addEventListener('pagehide', stop);
+  })();
+  </script>
+</body>
+</html>
